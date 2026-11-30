@@ -10,33 +10,33 @@ export interface ModelOption {
 export const GEMINI_MODEL_OPTIONS: ModelOption[] = [
   {
     id: "auto",
-    label: "อัตโนมัติ (Gemini 4)",
-    shortLabel: "Auto (G4)",
-    description: "เริ่มด้วย Gemini 4 Hydrogen และสลับโมเดลสำรองอัตโนมัติ",
+    label: "อัตโนมัติ (แนะนำ)",
+    shortLabel: "อัตโนมัติ",
+    description: "เลือกความเร็วและสลับโมเดลสำรองให้อัตโนมัติ (Gemini 4)",
   },
   {
     id: "gemini-4-hydrogen",
-    label: "Gemini 4 Hydrogen",
-    shortLabel: "G4 Hydrogen",
-    description: "เร็วและประหยัด เหมาะกับงานตรวจเช็กประจำวัน",
+    label: "เร็วทันใจ (G4 Hydrogen)",
+    shortLabel: "เร็วทันใจ",
+    description: "วิเคราะห์ไว ประหยัด เหมาะกับอาการทั่วไปหน้างาน",
   },
   {
     id: "gemini-4-neon",
-    label: "Gemini 4 Neon",
-    shortLabel: "G4 Neon",
-    description: "สมดุลความฉลาดและความเร็ว สำหรับงานซับซ้อน",
+    label: "ละเอียดสมดุล (G4 Neon)",
+    shortLabel: "ละเอียดสมดุล",
+    description: "สมดุลความแม่นยำและความเร็ว สำหรับงานวิเคราะห์หลายจุด",
   },
   {
     id: "gemini-4-carbon",
-    label: "Gemini 4 Carbon",
-    shortLabel: "G4 Carbon",
-    description: "วิเคราะห์เหตุผลเชิงลึกสูงสุด สำหรับปัญหาหลายระบบ",
+    label: "วิเคราะห์เชิงลึก (G4 Carbon)",
+    shortLabel: "วิเคราะห์เชิงลึก",
+    description: "คิดเหตุผลเชิงลึกสูงสุด สำหรับอาการซับซ้อนหรือหลายระบบ",
   },
   {
     id: "gemini-4-argon",
-    label: "Gemini 4 Argon",
-    shortLabel: "G4 Argon",
-    description: "รุ่นระดับองค์กรสำหรับงานวิศวกรรมซับซ้อน",
+    label: "วิศวกรรมขั้นสูง (G4 Argon)",
+    shortLabel: "ขั้นสูง",
+    description: "รุ่นระดับสูงสุดสำหรับงานเทคนิคและวงจรซับซ้อน",
   },
 ];
 

@@ -10,6 +10,17 @@ const DEFAULT_MAX_DIMENSION = 1600;
 const DEFAULT_QUALITY = 0.82;
 const SKIP_COMPRESSION_MAX_BYTES = 180 * 1024;
 
+export function isUnpreviewableHeic(mimeType?: string, fileName?: string): boolean {
+  const mime = (mimeType || "").split(";")[0]?.trim().toLowerCase() || "";
+  const lowerName = (fileName || "").trim().toLowerCase();
+  return (
+    mime === "image/heic" ||
+    mime === "image/heif" ||
+    lowerName.endsWith(".heic") ||
+    lowerName.endsWith(".heif")
+  );
+}
+
 export function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();

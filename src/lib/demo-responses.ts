@@ -1,6 +1,36 @@
-import { DiagnosticResponse } from "@/types/repair";
+import { summarizeAttachmentKinds } from "@/lib/media-helpers";
+import { AttachmentKind, DiagnosticResponse } from "@/types/repair";
 
-export function getDemoDiagnosticResponse(userText: string): DiagnosticResponse {
+function withDemoMediaSummary(
+  response: DiagnosticResponse,
+  attachedKinds?: AttachmentKind[]
+): DiagnosticResponse {
+  if (!attachedKinds || attachedKinds.length === 0) {
+    return response;
+  }
+
+  const hasMultimodal = attachedKinds.some(
+    (k) => k === "image" || k === "video" || k === "audio"
+  );
+  if (!hasMultimodal) {
+    return response;
+  }
+
+  const summary = summarizeAttachmentKinds(attachedKinds);
+  return {
+    ...response,
+    summaryTable: [
+      ...response.summaryTable,
+      { label: "สื่อที่แนบมา", value: `${summary} (รอเชื่อมต่อ Gemini AI)` },
+    ],
+    honestyNote: `ได้รับ${summary}เรียบร้อยแล้ว แต่ขณะนี้ระบบกำลังทำงานในโหมดสาธิต (Demo Mode — ยังไม่ได้ตั้งค่า GEMINI_API_KEY) จึงยังไม่ได้ถอดรหัสภาพ วิดีโอ หรือเสียงจริง แนะนำขั้นตอนตรวจมาตรฐานให้ก่อนครับ`,
+  };
+}
+
+export function getDemoDiagnosticResponse(
+  userText: string,
+  attachedKinds?: AttachmentKind[]
+): DiagnosticResponse {
   const lower = userText.toLowerCase();
 
   // Case 1: แอร์ / ตู้เย็น / เครื่องใช้ไฟฟ้า
@@ -11,7 +41,8 @@ export function getDemoDiagnosticResponse(userText: string): DiagnosticResponse 
     lower.includes("เครื่องซักผ้า") ||
     lower.includes("พัดลม")
   ) {
-    return {
+    return withDemoMediaSummary(
+      {
       headline: "ตรวจเช็กอาการแอร์ไม่เย็น มีแต่ลมร้อน (ฉบับทำเองได้ปลอดภัย)",
       riskLevel: "caution",
       riskSummary:
@@ -103,7 +134,9 @@ export function getDemoDiagnosticResponse(userText: string): DiagnosticResponse 
       ],
       closingPrompt:
         "ลองเช็ก 2 ขั้นนี้แล้วกดเลือกคำตอบในช่อง 'ตอบคำถามช่วยวิเคราะห์' ด้านขวา (หรือพิมพ์ผลกลับมา) เพื่อระบุอะไหล่ที่ต้องเปลี่ยนให้แม่นยำขึ้นครับ",
-    };
+    },
+      attachedKinds
+    );
   }
 
   // Case 2: อิเล็กทรอนิกส์ / ไอที / สำนักงาน
@@ -115,7 +148,8 @@ export function getDemoDiagnosticResponse(userText: string): DiagnosticResponse 
     lower.includes("จอ") ||
     lower.includes("เปิดไม่ติด")
   ) {
-    return {
+    return withDemoMediaSummary(
+      {
       headline: "ตรวจเช็กอุปกรณ์อิเล็กทรอนิกส์ / สำนักงาน เปิดไม่ติดหรือทำงานผิดปกติ",
       riskLevel: "safe",
       riskSummary:
@@ -193,11 +227,14 @@ export function getDemoDiagnosticResponse(userText: string): DiagnosticResponse 
       ],
       closingPrompt:
         "ลองทำ Power Drain แล้วเลือกสถานะไฟในช่อง 'ตอบคำถามช่วยวิเคราะห์' ด้านขวาได้เลยครับ ผมจะแนะนำขั้นต่อไปให้ทันที",
-    };
+    },
+      attachedKinds
+    );
   }
 
   // Case 3: Default / รถยนต์ (Automotive)
-  return {
+  return withDemoMediaSummary(
+    {
     headline: "แนวทางตรวจเช็กรถยนต์เบื้องต้น (ฉบับเจ้าของรถทำเองได้)",
     riskLevel: "caution",
     riskSummary:
@@ -287,6 +324,8 @@ export function getDemoDiagnosticResponse(userText: string): DiagnosticResponse 
     ],
     closingPrompt:
       "เลือกคำตอบในช่อง 'ตอบคำถามช่วยวิเคราะห์' ด้านขวา หรือแนบรูปรถ/หน้าปัด/ชิ้นส่วนที่สงสัยส่งมาได้เลยครับ!",
-  };
+  },
+    attachedKinds
+  );
 }
 

@@ -73,11 +73,17 @@ export interface DiagnosticResponse {
 export type AttachmentKind = "image" | "pdf" | "text" | "audio" | "video";
 
 export interface FileAttachment {
+  id?: string;
   name: string;
   mimeType: string;
   size: number;
-  dataUrl: string;
   kind: AttachmentKind;
+  dataUrl?: string;
+  blobId?: string;
+  geminiFileName?: string;
+  previewUrl?: string;
+  thumbnailDataUrl?: string;
+  durationSec?: number;
 }
 
 export interface ChatMessage {
@@ -100,11 +106,21 @@ export interface LoadingProgress {
   model?: string;
   previewHeadline?: string;
   previewRiskLevel?: RiskLevel;
+  previewRiskSummary?: string;
+  previewSummary?: SummaryItem[];
+  previewStepTitles?: string[];
 }
 
 export type DiagnoseStreamEvent =
   | { type: "status"; stage: string; message: string; model?: string }
-  | { type: "preview"; headline?: string; riskLevel?: RiskLevel }
+  | {
+      type: "preview";
+      headline?: string;
+      riskLevel?: RiskLevel;
+      riskSummary?: string;
+      summaryTable?: SummaryItem[];
+      stepTitles?: string[];
+    }
   | {
       type: "result";
       diagnostic: DiagnosticResponse;
@@ -117,7 +133,11 @@ export interface ToastItem {
   id: string;
   tone: "info" | "success" | "warning" | "error";
   message: string;
+  actionLabel?: string;
+  onAction?: () => void;
 }
+
+export type ThemePreference = "system" | "light" | "dark";
 
 export type CaseStatus = "diagnosing" | "waiting_parts" | "resolved";
 
@@ -147,9 +167,23 @@ export interface RepairCase {
   status?: CaseStatus;
   assetId?: string;
   assetSummary?: string;
+  repairCostThb?: number;
+  replacedPartsNote?: string;
   completedSteps?: Record<string, boolean>;
   acknowledgedSafety?: Record<string, boolean>;
   messages: ChatMessage[];
   updatedAt: number;
+}
+
+export interface CaseSummary {
+  id: string;
+  title: string;
+  category: RepairCategory;
+  status?: CaseStatus;
+  assetId?: string;
+  assetSummary?: string;
+  messageCount: number;
+  updatedAt: number;
+  repairCostThb?: number;
 }
 

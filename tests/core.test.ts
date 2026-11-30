@@ -5,11 +5,29 @@ import {
   buildShopeeAffiliateLink,
   hasActiveAffiliateConfig,
 } from "@/lib/affiliate";
+import { validateApiOrigin } from "@/lib/api-security";
+import {
+  buildAssetHistory,
+  createUserMessage,
+  detectAttachmentKind,
+} from "@/lib/case-helpers";
+import { getDemoDiagnosticResponse } from "@/lib/demo-responses";
+import { extractPartialPreview } from "@/lib/diagnose-stream";
 import { extractAndNormalizeDiagnostic } from "@/lib/diagnostic-schema";
 import {
   compactDiagnosticForHistory,
   compactUserHistoryText,
 } from "@/lib/history-compact";
+import {
+  formatMediaDuration,
+  isAllowedGeminiMediaMime,
+  isValidGeminiFileName,
+  MAX_INLINE_SINGLE_BYTES,
+  normalizeMediaMimeType,
+  shouldUseGeminiFileUpload,
+  summarizeAttachmentKinds,
+} from "@/lib/media-helpers";
+import { buildSystemPrompt } from "@/lib/prompts";
 import {
   classifyModelFailureReason,
   formatFriendlyApiError,
@@ -32,7 +50,7 @@ import {
   resolveCandidateModels,
   supportsThinkingLevel,
 } from "@/lib/models";
-import { checkRateLimit } from "@/lib/rate-limit";
+import { checkRateLimit, checkRateLimitAsync } from "@/lib/rate-limit";
 import {
   buildRepairSheetData,
   formatPartsListForCopy,
@@ -599,5 +617,281 @@ describe("models", () => {
 
     assert.equal(getModelDisplayName("gemini-4-hydrogen"), "Gemini 4 Hydrogen");
     assert.equal(getModelDisplayName("gemini-4-argon"), "Gemini 4 Argon");
+  });
+});
+
+describe("media-helpers & multimodal support", () => {
+  it("normalizes codec parameters, aliases, and infers MIME from extensions", () => {
+    assert.equal(
+      normalizeMediaMimeType("audio/webm;codecs=opus", "clip.webm", "audio"),
+      "audio/webm"
+    );
+    assert.equal(
+      normalizeMediaMimeType("audio/x-m4a", "voice.m4a", "audio"),
+      "audio/mp4"
+    );
+    assert.equal(
+      normalizeMediaMimeType("audio/x-wav", "motor.wav", "audio"),
+      "audio/wav"
+    );
+    assert.equal(
+      normalizeMediaMimeType("video/x-m4v", "engine.m4v", "video"),
+      "video/mp4"
+    );
+    assert.equal(
+      normalizeMediaMimeType("application/octet-stream", "noise.webm", "audio"),
+      "audio/webm"
+    );
+    assert.equal(
+      normalizeMediaMimeType("", "smoke.mov", "video"),
+      "video/quicktime"
+    );
+    assert.equal(
+      normalizeMediaMimeType("image/jpg", "board.jpg", "image"),
+      "image/jpeg"
+    );
+  });
+
+  it("validates Gemini media MIME allowlists and file names", () => {
+    assert.equal(isAllowedGeminiMediaMime("image/webp", "image"), true);
+    assert.equal(isAllowedGeminiMediaMime("image/heic", "image"), true);
+    assert.equal(
+      isAllowedGeminiMediaMime("audio/webm;codecs=opus", "audio"),
+      true
+    );
+    assert.equal(isAllowedGeminiMediaMime("audio/flac", "audio"), true);
+    assert.equal(isAllowedGeminiMediaMime("video/quicktime", "video"), true);
+    assert.equal(isAllowedGeminiMediaMime("video/mp4", "video"), true);
+    assert.equal(isAllowedGeminiMediaMime("application/pdf", "pdf"), true);
+    assert.equal(isAllowedGeminiMediaMime("video/mp4", "audio"), false);
+    assert.equal(isAllowedGeminiMediaMime("application/zip", "video"), false);
+
+    assert.equal(isValidGeminiFileName("files/abc123_XYZ-9"), true);
+    assert.equal(isValidGeminiFileName("files/x"), false);
+    assert.equal(isValidGeminiFileName("https://evil.example/files/abc"), false);
+  });
+
+  it("routes videos and large/overflow files to Gemini Files API while keeping text/small files inline", () => {
+    assert.equal(
+      shouldUseGeminiFileUpload({ kind: "text", size: 500_000 }, 0),
+      false
+    );
+    assert.equal(
+      shouldUseGeminiFileUpload({ kind: "video", size: 400_000 }, 0),
+      true
+    );
+    assert.equal(
+      shouldUseGeminiFileUpload(
+        { kind: "audio", size: MAX_INLINE_SINGLE_BYTES + 1 },
+        0
+      ),
+      true
+    );
+    assert.equal(
+      shouldUseGeminiFileUpload({ kind: "audio", size: 300_000 }, 0),
+      false
+    );
+    assert.equal(
+      shouldUseGeminiFileUpload({ kind: "image", size: 900_000 }, 1_800_000),
+      true
+    );
+  });
+
+  it("formats media durations and summarizes attachment kinds in Thai", () => {
+    assert.equal(formatMediaDuration(undefined), "");
+    assert.equal(formatMediaDuration(0), "");
+    assert.equal(formatMediaDuration(8), "0:08");
+    assert.equal(formatMediaDuration(65), "1:05");
+
+    assert.equal(summarizeAttachmentKinds(["image"]), "รูปภาพ");
+    assert.equal(
+      summarizeAttachmentKinds(["audio", "image"]),
+      "รูปภาพ และเสียงอาการ"
+    );
+    assert.equal(
+      summarizeAttachmentKinds(["video", "image", "audio", "image"]),
+      "รูปภาพ, วิดีโอ และเสียงอาการ"
+    );
+  });
+
+  it("detects image, video, and audio attachments correctly including audio/webm", () => {
+    const makeFile = (name: string, type: string) =>
+      ({ name, type, size: 1024 }) as File;
+
+    assert.equal(
+      detectAttachmentKind(makeFile("symptom.webm", "audio/webm;codecs=opus")),
+      "audio"
+    );
+    assert.equal(detectAttachmentKind(makeFile("clip.mov", "")), "video");
+    assert.equal(detectAttachmentKind(makeFile("clip.3gp", "")), "video");
+    assert.equal(detectAttachmentKind(makeFile("voice.m4a", "")), "audio");
+    assert.equal(detectAttachmentKind(makeFile("noise.flac", "")), "audio");
+    assert.equal(detectAttachmentKind(makeFile("photo.heic", "")), "image");
+
+    const userMsg = createUserMessage("", [
+      {
+        name: "panel.jpg",
+        mimeType: "image/jpeg",
+        size: 1000,
+        kind: "image",
+      },
+      {
+        name: "hum.webm",
+        mimeType: "audio/webm",
+        size: 2000,
+        kind: "audio",
+      },
+    ]);
+    assert.ok(userMsg.text.includes("รูปภาพ และเสียงอาการ"));
+    assert.ok(userMsg.text.includes("2 ไฟล์"));
+  });
+
+  it("includes multimodal diagnostic guidance in prompt and demo response", () => {
+    const prompt = buildSystemPrompt("beginner");
+    assert.ok(prompt.includes("การวิเคราะห์สื่อมัลติมีเดีย"));
+    assert.ok(prompt.includes("สิ่งที่พบจากภาพ/วิดีโอ/เสียง"));
+
+    const demo = getDemoDiagnosticResponse("", ["video", "audio"]);
+    assert.ok(
+      demo.summaryTable.some((row) => row.label === "สื่อที่แนบมา")
+    );
+    assert.ok(demo.honestyNote?.includes("วิดีโอ และเสียงอาการ"));
+  });
+});
+
+describe("partial JSON stream preview & security & garage 2.0", () => {
+  it("extracts headline, risk, summaryTable, and stepTitles from partial JSON stream", () => {
+    const partial = `{"headline":"เช็กอาการปั๊มน้ำตัดบ่อย","riskLevel":"caution","riskSummary":"สับเบรกเกอร์ลงก่อนทุกครั้ง","summaryTable":[{"label":"อุปกรณ์","value":"ปั๊มน้ำอัตโนมัติ"},{"label":"อาการ","value":"ตัดต่อถี่"}],"inspectionSteps":[{"stepNumber":1,"title":"เช็กจุดรั่วชักโครก"},{"stepNumber":2,"title":"เติมลมถังแรงดัน"`;
+
+    const preview = extractPartialPreview(partial);
+    assert.equal(preview.headline, "เช็กอาการปั๊มน้ำตัดบ่อย");
+    assert.equal(preview.riskLevel, "caution");
+    assert.equal(preview.riskSummary, "สับเบรกเกอร์ลงก่อนทุกครั้ง");
+    assert.equal(preview.summaryTable?.length, 2);
+    assert.deepEqual(preview.stepTitles, [
+      "เช็กจุดรั่วชักโครก",
+      "เติมลมถังแรงดัน",
+    ]);
+  });
+
+  it("builds My Garage 2.0 asset history with resolved counts, cost sum, and deduplicated parts", () => {
+    const cases: RepairCase[] = [
+      {
+        id: "c1",
+        title: "รอบ 1 แอร์ไม่เย็น",
+        category: "appliance",
+        status: "resolved",
+        assetId: "asset-ac-1",
+        repairCostThb: 180,
+        replacedPartsNote: "เปลี่ยนแคปรัน 35uF",
+        updatedAt: 2000,
+        messages: [
+          {
+            id: "m1",
+            role: "assistant",
+            text: "ok",
+            timestamp: 2000,
+            diagnostic: {
+              headline: "เปลี่ยนแคปรัน",
+              riskLevel: "caution",
+              riskSummary: "สับเบรกเกอร์",
+              summaryTable: [],
+              inspectionSteps: [],
+              toolsNeeded: [],
+              recommendedParts: [
+                {
+                  name: "แคปรัน",
+                  specOrCode: "35uF 450V",
+                  howToVerify: "เทียบฉลาก",
+                  estimatedPriceThb: "150 บาท",
+                  searchKeyword: "แคปรัน 35uF",
+                },
+              ],
+              wizardQuestions: [],
+              closingPrompt: "",
+            },
+          },
+        ],
+      },
+      {
+        id: "c2",
+        title: "รอบ 2 ล้างคอยล์",
+        category: "appliance",
+        status: "diagnosing",
+        assetId: "asset-ac-1",
+        repairCostThb: 320,
+        updatedAt: 3000,
+        messages: [],
+      },
+      {
+        id: "c3",
+        title: "เคสรถยนต์คนละชิ้น",
+        category: "automotive",
+        status: "resolved",
+        assetId: "asset-car-1",
+        repairCostThb: 999,
+        updatedAt: 4000,
+        messages: [],
+      },
+    ];
+
+    const summary = buildAssetHistory("asset-ac-1", cases);
+    assert.equal(summary.totalCases, 2);
+    assert.equal(summary.resolvedCount, 1);
+    assert.equal(summary.totalCostThb, 500);
+    assert.equal(summary.cases[0]?.id, "c2");
+    assert.equal(summary.partsHistory.length, 2);
+  });
+
+  it("matches expanded Thai tech notes without cross-category false positives", () => {
+    const viosHits = findRelevantTechNotes(
+      "Toyota Vios 1NZ เดินเบาสั่นหลังถอดแบตเตอรี่",
+      { category: "automotive" }
+    );
+    assert.ok(viosHits.some((n) => n.id === "toyota-vios-yaris-1nz-3nr"));
+
+    const pumpHits = findRelevantTechNotes(
+      "ปั๊มน้ำในบ้านตัดต่อถี่เวลาปิดก๊อก",
+      { category: "appliance" }
+    );
+    assert.ok(pumpHits.some((n) => n.id === "home-water-pump-pressure-switch"));
+
+    const carPumpHits = findRelevantTechNotes(
+      "ปั๊มติ๊กรถยนต์สตาร์ทไม่ติด",
+      { category: "automotive" }
+    );
+    assert.equal(
+      carPumpHits.some((n) => n.id === "home-water-pump-pressure-switch"),
+      false
+    );
+
+    const fridgeHits = findRelevantTechNotes(
+      "ตู้เย็น 2 ประตู ช่องฟรีซเย็นแต่ช่องล่างไม่เย็น",
+      { category: "appliance" }
+    );
+    assert.ok(fridgeHits.some((n) => n.id === "refrigerator-no-frost-defrost"));
+  });
+
+  it("validates API origin and falls back cleanly in checkRateLimitAsync", async () => {
+    const sameOriginReq = {
+      headers: new Headers({
+        host: "fixit.example",
+        origin: "https://fixit.example",
+      }),
+      nextUrl: { host: "fixit.example" },
+    };
+    assert.equal(validateApiOrigin(sameOriginReq).ok, true);
+
+    const crossOriginReq = {
+      headers: new Headers({
+        host: "fixit.example",
+        origin: "https://evil.attacker.test",
+      }),
+      nextUrl: { host: "fixit.example" },
+    };
+    assert.equal(validateApiOrigin(crossOriginReq).ok, false);
+
+    const rl = await checkRateLimitAsync("async-test-key-1", 2, 60_000);
+    assert.equal(rl.allowed, true);
   });
 });

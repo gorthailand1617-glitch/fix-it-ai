@@ -59,3 +59,69 @@ export function checkRateLimit(
     retryAfterSeconds: 0,
   };
 }
+
+/**
+ * Distributed sliding-window-style rate limiter backed by Upstash Redis REST API
+ * when configured, gracefully falling back to in-memory limiting.
+ */
+export async function checkRateLimitAsync(
+  key: string,
+  maxRequests: number,
+  windowMs: number = DEFAULT_WINDOW_MS
+): Promise<RateLimitResult> {
+  const redisUrl = process.env.UPSTASH_REDIS_REST_URL?.trim().replace(/\/+$/, "");
+  const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+
+  if (!redisUrl || !redisToken) {
+    return checkRateLimit(key, maxRequests, windowMs);
+  }
+
+  const bucket = Math.floor(Date.now() / windowMs);
+  const redisKey = `fixit:rl:${key}:${bucket}`;
+
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 1_500);
+
+    const res = await fetch(`${redisUrl}/pipeline`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${redisToken}`,
+        "Content-Type": "application/json",
+      },
+      signal: controller.signal,
+      body: JSON.stringify([
+        ["INCR", redisKey],
+        ["PEXPIRE", redisKey, String(windowMs), "NX"],
+      ]),
+    }).finally(() => clearTimeout(timeoutId));
+
+    if (!res.ok) {
+      return checkRateLimit(key, maxRequests, windowMs);
+    }
+
+    const data = (await res.json()) as Array<{ result?: unknown }>;
+    const count = Number(data?.[0]?.result);
+    if (!Number.isFinite(count) || count <= 0) {
+      return checkRateLimit(key, maxRequests, windowMs);
+    }
+
+    if (count > maxRequests) {
+      const nextBucketAt = (bucket + 1) * windowMs;
+      const retryAfterMs = Math.max(1_000, nextBucketAt - Date.now());
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSeconds: Math.ceil(retryAfterMs / 1_000),
+      };
+    }
+
+    return {
+      allowed: true,
+      remaining: Math.max(0, maxRequests - count),
+      retryAfterSeconds: 0,
+    };
+  } catch {
+    return checkRateLimit(key, maxRequests, windowMs);
+  }
+}

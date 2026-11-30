@@ -1,23 +1,27 @@
 "use client";
 
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
+  Camera,
   FileAudio,
   FileText,
   FileVideo,
-  Loader2,
   RotateCcw,
-  XCircle,
 } from "lucide-react";
 import DiagnosticCard from "@/components/DiagnosticCard";
-import { formatFileSize } from "@/lib/case-helpers";
-import { getModelDisplayName } from "@/lib/models";
+import DiagnosticSkeleton from "@/components/DiagnosticSkeleton";
+import {
+  formatFileSize,
+  normalizeMessageAttachments,
+} from "@/lib/case-helpers";
+import { isUnpreviewableHeic } from "@/lib/image-compress";
+import { formatMediaDuration } from "@/lib/media-helpers";
 import {
   ChatMessage,
+  DiagnosticResponse,
   FileAttachment,
   LoadingProgress,
   RepairCategory,
-  RiskLevel,
 } from "@/types/repair";
 
 interface ChatMessageListProps {
@@ -37,45 +41,59 @@ interface ChatMessageListProps {
   activeWizardMsgId?: string;
   activeWizardCount?: number;
   onFocusWizard?: () => void;
+  onOpenFieldMode?: (
+    data: DiagnosticResponse,
+    messageId?: string,
+    initialStepIndex?: number
+  ) => void;
 }
 
-const PREVIEW_RISK_BADGE: Record<
-  RiskLevel,
-  { label: string; className: string }
-> = {
-  safe: {
-    label: "ทำเองได้ปลอดภัย",
-    className: "bg-emerald-100 text-emerald-800 border-emerald-200",
-  },
-  caution: {
-    label: "ต้องระวังพิเศษ",
-    className: "bg-amber-100 text-amber-800 border-amber-200",
-  },
-  danger: {
-    label: "อันตราย — ควรเรียกช่าง",
-    className: "bg-rose-100 text-rose-800 border-rose-200",
-  },
-};
+function UserImageThumbnail({
+  img,
+  onPreviewImage,
+}: {
+  img: FileAttachment;
+  onPreviewImage?: (image: { src: string; name: string }) => void;
+}) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const imgSrc = img.previewUrl || img.dataUrl;
+  const unpreviewable = !imgSrc || imgFailed || isUnpreviewableHeic(img.mimeType, img.name);
 
-function getMessageAttachments(msg: ChatMessage): FileAttachment[] {
-  if (msg.attachments && msg.attachments.length > 0) {
-    return msg.attachments;
+  if (unpreviewable) {
+    return (
+      <div className="rounded-xl bg-white/10 border border-white/15 px-3 py-2.5 text-xs text-slate-200 flex items-center gap-2">
+        <Camera className="w-4 h-4 text-orange-400 shrink-0" />
+        <span className="truncate">
+          {imgSrc
+            ? `รูปภาพ (${img.name})`
+            : `รูปภาพที่ส่งวิเคราะห์แล้ว (${img.name})`}
+        </span>
+      </div>
+    );
   }
-  if (msg.attachment) {
-    return [msg.attachment];
-  }
-  if (msg.imageDataUrl) {
-    return [
-      {
-        name: "image",
-        mimeType: "image/jpeg",
-        size: 0,
-        dataUrl: msg.imageDataUrl,
-        kind: "image",
-      },
-    ];
-  }
-  return [];
+
+  return (
+    <button
+      type="button"
+      onClick={() =>
+        onPreviewImage?.({
+          src: imgSrc,
+          name: img.name || "image.png",
+        })
+      }
+      className="group relative block rounded-xl overflow-hidden bg-black/20 cursor-zoom-in focus:outline-none focus:ring-2 focus:ring-orange-400"
+      title="คลิกเพื่อขยายรูป"
+    >
+      {/* Inline base64 or session object URL — next/image cannot optimize local blobs */}
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        src={imgSrc}
+        alt={img.name || "รูปประกอบอาการ"}
+        onError={() => setImgFailed(true)}
+        className="max-h-56 w-full object-cover group-hover:opacity-90 transition-opacity"
+      />
+    </button>
+  );
 }
 
 function ChatMessageList({
@@ -95,6 +113,7 @@ function ChatMessageList({
   activeWizardMsgId,
   activeWizardCount,
   onFocusWizard,
+  onOpenFieldMode,
 }: ChatMessageListProps) {
   const chatEndRef = useRef<HTMLDivElement>(null);
 
@@ -106,13 +125,18 @@ function ChatMessageList({
     <>
       {messages.map((msg) => {
         if (msg.role === "user") {
-          const msgAtts = getMessageAttachments(msg);
+          const msgAtts = normalizeMessageAttachments(msg);
           const images = msgAtts.filter((a) => a.kind === "image");
-          const others = msgAtts.filter((a) => a.kind !== "image");
+          const videos = msgAtts.filter((a) => a.kind === "video");
+          const audios = msgAtts.filter((a) => a.kind === "audio");
+          const docs = msgAtts.filter(
+            (a) =>
+              a.kind !== "image" && a.kind !== "video" && a.kind !== "audio"
+          );
 
           return (
             <div key={msg.id} className="flex justify-end">
-              <div className="max-w-[90%] sm:max-w-[75%] rounded-2xl rounded-tr-xs bg-slate-900 text-white px-3.5 py-2.5 sm:px-4 sm:py-3 shadow-xs space-y-2">
+              <div className="max-w-[92%] sm:max-w-[75%] rounded-2xl rounded-tr-xs bg-slate-900 dark:bg-slate-800 text-white px-3.5 py-2.5 sm:px-4 sm:py-3 shadow-xs space-y-2 border border-transparent dark:border-slate-700">
                 {images.length > 0 && (
                   <div
                     className={`grid gap-2 ${
@@ -120,42 +144,111 @@ function ChatMessageList({
                     }`}
                   >
                     {images.map((img, i) => (
-                      <button
-                        key={i}
-                        type="button"
-                        onClick={() =>
-                          onPreviewImage?.({
-                            src: img.dataUrl,
-                            name: img.name || "image.png",
-                          })
-                        }
-                        className="group relative block rounded-xl overflow-hidden bg-black/20 cursor-zoom-in focus:outline-none focus:ring-2 focus:ring-orange-400"
-                        title="คลิกเพื่อขยายรูป"
-                      >
-                        {/* Inline base64 Data URL uploaded by the user — next/image does not optimize inline data URLs */}
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img
-                          src={img.dataUrl}
-                          alt={img.name || "รูปประกอบอาการ"}
-                          className="max-h-56 w-full object-cover group-hover:opacity-90 transition-opacity"
-                        />
-                      </button>
+                      <UserImageThumbnail
+                        key={img.id || i}
+                        img={img}
+                        onPreviewImage={onPreviewImage}
+                      />
                     ))}
                   </div>
                 )}
 
-                {others.map((att, i) => (
+                {videos.map((vid, i) => {
+                  const videoSrc = vid.previewUrl || vid.dataUrl;
+                  const durationLabel = formatMediaDuration(vid.durationSec);
+                  return (
+                    <div
+                      key={vid.id || i}
+                      className="rounded-xl bg-white/10 border border-white/15 overflow-hidden text-xs"
+                    >
+                      {videoSrc ? (
+                        <video
+                          controls
+                          playsInline
+                          preload="metadata"
+                          poster={vid.thumbnailDataUrl}
+                          src={videoSrc}
+                          className="w-full max-h-64 rounded-t-xl bg-black"
+                        />
+                      ) : vid.thumbnailDataUrl ? (
+                        <div className="relative bg-black">
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={vid.thumbnailDataUrl}
+                            alt={vid.name}
+                            className="w-full max-h-48 object-cover opacity-75"
+                          />
+                          <div className="absolute inset-0 flex items-center justify-center bg-black/35">
+                            <span className="px-2.5 py-1 rounded-full bg-black/70 text-[11px] font-medium text-white">
+                              วิดีโอที่ส่งวิเคราะห์แล้ว
+                            </span>
+                          </div>
+                        </div>
+                      ) : null}
+
+                      <div className="flex items-center gap-2 px-3 py-2">
+                        <FileVideo className="w-4 h-4 text-orange-400 shrink-0" />
+                        <div className="min-w-0 flex-1">
+                          <div className="font-semibold truncate">
+                            {vid.name}
+                          </div>
+                          <div className="text-[11px] text-slate-300">
+                            {durationLabel
+                              ? `${durationLabel} · ${formatFileSize(vid.size)}`
+                              : formatFileSize(vid.size)}
+                            {!videoSrc && !vid.thumbnailDataUrl
+                              ? " · วิดีโอที่ส่งวิเคราะห์แล้ว"
+                              : ""}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {audios.map((aud, i) => {
+                  const audioSrc = aud.previewUrl || aud.dataUrl;
+                  const durationLabel = formatMediaDuration(aud.durationSec);
+                  return (
+                    <div
+                      key={aud.id || i}
+                      className="rounded-xl bg-white/10 border border-white/15 px-3 py-2 text-xs space-y-1.5"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <FileAudio className="w-4 h-4 text-orange-400 shrink-0" />
+                        <div className="min-w-0 flex-1">
+                          <div className="font-semibold truncate">
+                            {aud.name}
+                          </div>
+                          <div className="text-[11px] text-slate-300">
+                            {durationLabel
+                              ? `${durationLabel} · ${formatFileSize(aud.size)}`
+                              : formatFileSize(aud.size)}
+                          </div>
+                        </div>
+                      </div>
+                      {audioSrc ? (
+                        <audio
+                          controls
+                          preload="metadata"
+                          src={audioSrc}
+                          className="w-full h-9"
+                        />
+                      ) : (
+                        <div className="text-[11px] text-slate-300">
+                          ไฟล์เสียงที่ส่งวิเคราะห์แล้ว
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {docs.map((att, i) => (
                   <div
-                    key={i}
+                    key={att.id || i}
                     className="flex items-center gap-2.5 rounded-xl bg-white/10 border border-white/15 px-3 py-2 text-xs"
                   >
-                    {att.kind === "audio" ? (
-                      <FileAudio className="w-4 h-4 text-orange-400 shrink-0" />
-                    ) : att.kind === "video" ? (
-                      <FileVideo className="w-4 h-4 text-orange-400 shrink-0" />
-                    ) : (
-                      <FileText className="w-4 h-4 text-orange-400 shrink-0" />
-                    )}
+                    <FileText className="w-4 h-4 text-orange-400 shrink-0" />
                     <div className="min-w-0">
                       <div className="font-semibold truncate">{att.name}</div>
                       <div className="text-[11px] text-slate-300">
@@ -175,7 +268,7 @@ function ChatMessageList({
 
         return (
           <div key={msg.id} className="flex justify-start">
-            <div className="w-full rounded-xl sm:rounded-2xl border border-slate-200 bg-white p-3 sm:p-5 shadow-xs">
+            <div className="w-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 sm:p-5 shadow-xs">
               {msg.diagnostic ? (
                 <DiagnosticCard
                   data={msg.diagnostic}
@@ -196,17 +289,18 @@ function ChatMessageList({
                   onFocusWizard={
                     msg.id === activeWizardMsgId ? onFocusWizard : undefined
                   }
+                  onOpenFieldMode={onOpenFieldMode}
                 />
               ) : (
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <p className="text-sm text-rose-600 leading-relaxed">
+                  <p className="text-sm text-rose-600 dark:text-rose-400 leading-relaxed">
                     {msg.text}
                   </p>
                   {!isLoading && onRetryMessage && (
                     <button
                       type="button"
                       onClick={() => onRetryMessage(msg.id)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-orange-50 text-orange-700 border border-orange-200 hover:bg-orange-100 transition-colors shrink-0"
+                      className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-orange-50 dark:bg-orange-950/60 text-orange-700 dark:text-orange-300 border border-orange-200 dark:border-orange-800 hover:bg-orange-100 transition-colors shrink-0"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
                       <span>ลองวิเคราะห์ใหม่</span>
@@ -220,58 +314,10 @@ function ChatMessageList({
       })}
 
       {isLoading && (
-        <div className="rounded-2xl border border-slate-200 bg-white px-4 py-3.5 shadow-xs space-y-2.5">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              <Loader2 className="w-4 h-4 text-orange-600 animate-spin shrink-0" />
-              <div className="min-w-0">
-                <p className="text-sm text-slate-700 font-medium truncate">
-                  {loadingProgress?.message ||
-                    "กำลังวิเคราะห์อาการ จัดทำแผนภาพและขั้นตอนตรวจเช็ก..."}
-                </p>
-                {loadingProgress?.model && (
-                  <p className="text-[11px] text-slate-400">
-                    โมเดล: {getModelDisplayName(loadingProgress.model)}
-                  </p>
-                )}
-              </div>
-            </div>
-
-            {onCancelLoading && (
-              <button
-                type="button"
-                onClick={onCancelLoading}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-slate-600 bg-slate-100 hover:bg-rose-50 hover:text-rose-700 border border-slate-200 hover:border-rose-200 transition-colors shrink-0"
-              >
-                <XCircle className="w-3.5 h-3.5" />
-                <span>ยกเลิก</span>
-              </button>
-            )}
-          </div>
-
-          {loadingProgress?.previewHeadline && (
-            <div className="rounded-xl border border-orange-100 bg-orange-50/50 px-3 py-2 space-y-1">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-bold text-slate-800">
-                  {loadingProgress.previewHeadline}
-                </span>
-                {loadingProgress.previewRiskLevel && (
-                  <span
-                    className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
-                      PREVIEW_RISK_BADGE[loadingProgress.previewRiskLevel]
-                        .className
-                    }`}
-                  >
-                    {
-                      PREVIEW_RISK_BADGE[loadingProgress.previewRiskLevel]
-                        .label
-                    }
-                  </span>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
+        <DiagnosticSkeleton
+          loadingProgress={loadingProgress}
+          onCancelLoading={onCancelLoading}
+        />
       )}
 
       <div ref={chatEndRef} />

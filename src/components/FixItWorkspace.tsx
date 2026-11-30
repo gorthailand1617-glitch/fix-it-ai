@@ -3,99 +3,59 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ClipboardCheck,
-  HelpCircle,
+  Download,
   Menu,
-  SlidersHorizontal,
-  Sparkles,
+  Moon,
+  Sun,
   UploadCloud,
   Warehouse,
+  WifiOff,
 } from "lucide-react";
 import CaseSidebar from "@/components/CaseSidebar";
-import ChatComposer from "@/components/ChatComposer";
+import ChatComposer, { ChatComposerHandle } from "@/components/ChatComposer";
 import ChatMessageList from "@/components/ChatMessageList";
+import FieldModeModal from "@/components/FieldModeModal";
 import GarageModal from "@/components/GarageModal";
 import ImageLightbox from "@/components/ImageLightbox";
+import MobileBottomNav, { MobileNavTab } from "@/components/MobileBottomNav";
+import MobileSettingsSheet from "@/components/MobileSettingsSheet";
 import RepairSheetModal from "@/components/RepairSheetModal";
 import ToastContainer from "@/components/ToastContainer";
 import WelcomeScreen from "@/components/WelcomeScreen";
+import WizardBottomSheet from "@/components/WizardBottomSheet";
 import WizardPanel from "@/components/WizardPanel";
+import { useDiagnoseStream } from "@/hooks/useDiagnoseStream";
+import { usePwaStatus } from "@/hooks/usePwaStatus";
+import { useRepairCases } from "@/hooks/useRepairCases";
+import { useTheme } from "@/hooks/useTheme";
 import {
-  createAssistantMessage,
   createEmptyCase,
-  createErrorMessage,
   createToast,
   createUserMessage,
-  detectAttachmentKind,
-  formatFileSize,
-  nowTimestamp,
+  normalizeMessageAttachments,
 } from "@/lib/case-helpers";
 import { CASE_STATUS_META } from "@/lib/categories";
-import { parseDiagnoseStreamLine } from "@/lib/gemini-errors";
-import { compressImageFile, readFileAsDataUrl } from "@/lib/image-compress";
 import { GEMINI_MODEL_OPTIONS } from "@/lib/models";
-import {
-  loadAssets,
-  loadCases,
-  loadExplanationMode,
-  loadModelProfile,
-  saveAssets,
-  saveCases,
-  saveExplanationMode,
-  saveModelProfile,
-} from "@/lib/storage";
+import { processIncomingFiles } from "@/lib/workspace-media";
 import {
   CaseStatus,
   ChatMessage,
-  DiagnoseStreamEvent,
+  DiagnosticResponse,
   EquipmentAsset,
-  ExplanationMode,
   FileAttachment,
-  LoadingProgress,
   ModelProfileId,
-  RepairCase,
   RepairCategory,
   ToastItem,
 } from "@/types/repair";
 
-const MAX_RAW_IMAGE_BYTES = 30 * 1024 * 1024;
-const MAX_SINGLE_FILE_BYTES = 10 * 1024 * 1024;
-const MAX_TOTAL_FILES_BYTES = 15 * 1024 * 1024;
-
-function normalizeMessageAttachments(msg: ChatMessage): FileAttachment[] {
-  if (msg.attachments && msg.attachments.length > 0) {
-    return msg.attachments;
-  }
-  if (msg.attachment) {
-    return [msg.attachment];
-  }
-  if (msg.imageDataUrl) {
-    return [
-      {
-        name: "image",
-        mimeType: "image/jpeg",
-        size: 0,
-        dataUrl: msg.imageDataUrl,
-        kind: "image",
-      },
-    ];
-  }
-  return [];
-}
-
 export default function FixItWorkspace() {
-  const [cases, setCases] = useState<RepairCase[]>([]);
-  const [activeCaseId, setActiveCaseId] = useState<string>("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
-
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<FileAttachment[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [loadingProgress, setLoadingProgress] =
-    useState<LoadingProgress | null>(null);
   const [wizardDismissedForMsgId, setWizardDismissedForMsgId] = useState<
     string | null
   >(null);
-  const [mobilePane, setMobilePane] = useState<"guide" | "wizard">("guide");
+  const [wizardSheetOpen, setWizardSheetOpen] = useState(false);
   const [wizardHighlighted, setWizardHighlighted] = useState(false);
   const [showMobileSettings, setShowMobileSettings] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -106,19 +66,13 @@ export default function FixItWorkspace() {
   } | null>(null);
   const [showRepairSheet, setShowRepairSheet] = useState(false);
   const [showGarageModal, setShowGarageModal] = useState(false);
-  const [assets, setAssets] = useState<EquipmentAsset[]>([]);
-  const [explanationMode, setExplanationMode] =
-    useState<ExplanationMode>("beginner");
-  const [modelProfile, setModelProfile] = useState<ModelProfileId>("auto");
+  const [fieldModeState, setFieldModeState] = useState<{
+    data: DiagnosticResponse;
+    messageId?: string;
+    initialStepIndex: number;
+  } | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
-  const hasLoadedRef = useRef(false);
-  const skipNextSaveRef = useRef(false);
-  const latestCasesRef = useRef<RepairCase[]>([]);
-  const pendingSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
-    null
-  );
-  const activeCaseIdRef = useRef("");
   const lastAssistantMsgIdRef = useRef<string | null>(null);
   const wizardAsideRef = useRef<HTMLElement | null>(null);
   const wizardHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
@@ -128,148 +82,86 @@ export default function FixItWorkspace() {
     (overrideText?: string, overrideCategory?: RepairCategory) => void
   >(() => {});
   const retryMessageRef = useRef<(errorMessageId: string) => void>(() => {});
-  const quotaWarnedRef = useRef(false);
-  const abortControllerRef = useRef<AbortController | null>(null);
   const dragCounterRef = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerRef = useRef<ChatComposerHandle | null>(null);
+  const attachmentsRef = useRef<FileAttachment[]>([]);
+  const rawFileMapRef = useRef<Map<string, File>>(new Map());
+  const objectUrlsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    attachmentsRef.current = attachments;
+  }, [attachments]);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
   const addToast = useCallback(
-    (tone: ToastItem["tone"], message: string) => {
-      const toast = createToast(tone, message);
+    (
+      tone: ToastItem["tone"],
+      message: string,
+      options?: { actionLabel?: string; onAction?: () => void }
+    ) => {
+      const toast = createToast(tone, message, options);
       setToasts((prev) => [...prev.slice(-3), toast]);
+      const durationMs = options?.onAction ? 6000 : 4500;
       setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== toast.id));
-      }, 4500);
+      }, durationMs);
     },
     []
   );
 
-  const flushCasesSave = useCallback(() => {
-    if (!hasLoadedRef.current || latestCasesRef.current.length === 0) return;
-    if (pendingSaveTimerRef.current) {
-      clearTimeout(pendingSaveTimerRef.current);
-      pendingSaveTimerRef.current = null;
-    }
-    saveCases(latestCasesRef.current).then((result) => {
-      if (result.quotaExceeded && !quotaWarnedRef.current) {
-        quotaWarnedRef.current = true;
-        addToast(
-          "warning",
-          "พื้นที่เก็บข้อมูลในเบราว์เซอร์เต็ม เคสใหม่ที่มีไฟล์ขนาดใหญ่อาจไม่ถูกบันทึก แนะนำให้ลบเคสเก่าที่ไม่ใช้แล้วครับ"
-        );
-      }
-    });
-  }, [addToast]);
+  const { themePreference, isDark, setThemePreference, toggleDarkLight } =
+    useTheme();
+  const { isOnline, canInstall, triggerInstall } = usePwaStatus();
 
-  // Abort any in-flight diagnostic request and clear highlight timer on unmount
+  const {
+    cases,
+    setCases,
+    activeCase,
+    setActiveCaseId,
+    assets,
+    explanationMode,
+    modelProfile,
+    selectCase,
+    createNewCase,
+    startCaseWithAsset,
+    deleteCaseWithUndo,
+    renameCase,
+    changeCaseStatus,
+    changeActiveCaseCategory,
+    updateCaseResolution,
+    toggleStep,
+    toggleSafetyAck,
+    saveAsset,
+    deleteAsset,
+    changeExplanationMode,
+    changeModelProfile,
+  } = useRepairCases(addToast);
+
+  const { isLoading, loadingProgress, executeDiagnosis, cancelRequest } =
+    useDiagnoseStream({
+      explanationMode,
+      modelProfile,
+      rawFileMapRef,
+      setCases,
+      addToast,
+    });
+
   useEffect(() => {
+    const objectUrls = objectUrlsRef.current;
+    const rawFiles = rawFileMapRef.current;
     return () => {
-      abortControllerRef.current?.abort();
       if (wizardHighlightTimerRef.current) {
         clearTimeout(wizardHighlightTimerRef.current);
       }
+      objectUrls.forEach((url) => URL.revokeObjectURL(url));
+      objectUrls.clear();
+      rawFiles.clear();
     };
   }, []);
-
-  // Hydrate saved cases, equipment assets, mode, and model profile from IndexedDB
-  useEffect(() => {
-    let cancelled = false;
-    Promise.all([
-      loadCases(),
-      loadAssets(),
-      loadExplanationMode(),
-      loadModelProfile(),
-    ]).then(([caseResult, loadedAssets, loadedMode, loadedModelProfile]) => {
-      if (cancelled) return;
-      hasLoadedRef.current = true;
-      skipNextSaveRef.current = true;
-      latestCasesRef.current = caseResult.cases;
-      setCases(caseResult.cases);
-      setAssets(loadedAssets);
-      setExplanationMode(loadedMode);
-      setModelProfile(loadedModelProfile);
-      if (caseResult.cases[0]) {
-        setActiveCaseId(caseResult.cases[0].id);
-      }
-      if (caseResult.migratedFromLocalStorage) {
-        addToast(
-          "info",
-          "ย้ายประวัติเคสซ่อมไปยังระบบจัดเก็บใหม่ (IndexedDB) เรียบร้อยแล้ว"
-        );
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [addToast]);
-
-  // Debounce persisting cases after initial hydration completes
-  useEffect(() => {
-    latestCasesRef.current = cases;
-    if (!hasLoadedRef.current || cases.length === 0) return;
-    if (skipNextSaveRef.current) {
-      skipNextSaveRef.current = false;
-      return;
-    }
-
-    if (pendingSaveTimerRef.current) {
-      clearTimeout(pendingSaveTimerRef.current);
-    }
-    pendingSaveTimerRef.current = setTimeout(() => {
-      pendingSaveTimerRef.current = null;
-      flushCasesSave();
-    }, 250);
-
-    return () => {
-      if (pendingSaveTimerRef.current) {
-        clearTimeout(pendingSaveTimerRef.current);
-        pendingSaveTimerRef.current = null;
-      }
-    };
-  }, [cases, flushCasesSave]);
-
-  // Flush any pending debounced save on tab hide, pagehide, or unmount
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (
-        document.visibilityState === "hidden" &&
-        pendingSaveTimerRef.current
-      ) {
-        flushCasesSave();
-      }
-    };
-    const handlePageHide = () => {
-      if (pendingSaveTimerRef.current) {
-        flushCasesSave();
-      }
-    };
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-    window.addEventListener("pagehide", handlePageHide);
-    return () => {
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
-      window.removeEventListener("pagehide", handlePageHide);
-      if (pendingSaveTimerRef.current) {
-        flushCasesSave();
-      }
-    };
-  }, [flushCasesSave]);
-
-  // Persist assets after initial hydration completes
-  useEffect(() => {
-    if (!hasLoadedRef.current) return;
-    saveAssets(assets);
-  }, [assets]);
-
-  const activeCase = cases.find((c) => c.id === activeCaseId) || cases[0];
-  const resolvedActiveCaseId = activeCase?.id || "";
-
-  useEffect(() => {
-    activeCaseIdRef.current = resolvedActiveCaseId;
-  }, [resolvedActiveCaseId]);
 
   const handleCloseSidebar = useCallback(() => {
     setSidebarOpen(false);
@@ -280,128 +172,46 @@ export default function FixItWorkspace() {
     setShowGarageModal(true);
   }, []);
 
-  const handleSelectCase = useCallback((id: string) => {
-    setActiveCaseId(id);
-    setMobilePane("guide");
-    setSidebarOpen(false);
-  }, []);
+  const handleSelectCase = useCallback(
+    (id: string) => {
+      selectCase(id);
+      setWizardSheetOpen(false);
+      setSidebarOpen(false);
+    },
+    [selectCase]
+  );
 
-  const handleNewCase = useCallback((category: RepairCategory = "automotive") => {
-    const newCase = createEmptyCase(category);
-    setCases((prev) => [newCase, ...prev]);
-    setActiveCaseId(newCase.id);
-    setWizardDismissedForMsgId(null);
-    setMobilePane("guide");
-    setSidebarOpen(false);
-  }, []);
+  const handleNewCase = useCallback(
+    (category: RepairCategory = "automotive") => {
+      createNewCase(category);
+      setWizardDismissedForMsgId(null);
+      setWizardSheetOpen(false);
+      setSidebarOpen(false);
+    },
+    [createNewCase]
+  );
 
-  const handleSaveAsset = (asset: EquipmentAsset) => {
-    setAssets((prev) => {
-      const exists = prev.some((item) => item.id === asset.id);
-      if (exists) {
-        return prev.map((item) => (item.id === asset.id ? asset : item));
-      }
-      return [asset, ...prev];
-    });
-    addToast("success", `บันทึกอุปกรณ์ "${asset.name}" เรียบร้อยแล้ว`);
-  };
+  const handleStartCaseWithAsset = useCallback(
+    (asset: EquipmentAsset) => {
+      startCaseWithAsset(asset);
+      setWizardDismissedForMsgId(null);
+      setWizardSheetOpen(false);
+      setShowGarageModal(false);
+      setSidebarOpen(false);
+      requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    },
+    [startCaseWithAsset]
+  );
 
-  const handleDeleteAsset = (id: string) => {
-    setAssets((prev) => prev.filter((item) => item.id !== id));
-    addToast("info", "ลบอุปกรณ์ออกจากคลังแล้ว");
-  };
-
-  const handleStartCaseWithAsset = (asset: EquipmentAsset) => {
-    const newCase = createEmptyCase(asset.category, asset);
-    setCases((prev) => [newCase, ...prev]);
-    setActiveCaseId(newCase.id);
-    setWizardDismissedForMsgId(null);
-    setMobilePane("guide");
-    setShowGarageModal(false);
-    setSidebarOpen(false);
-    addToast(
-      "info",
-      `เปิดเคสสำหรับ ${asset.name} แล้ว พิมพ์หรือถ่ายรูปอาการได้เลย`
-    );
-    requestAnimationFrame(() => {
-      textareaRef.current?.focus();
-    });
-  };
-
-  const handleChangeExplanationMode = (mode: ExplanationMode) => {
-    setExplanationMode(mode);
-    saveExplanationMode(mode);
-  };
-
-  const handleChangeModelProfile = (nextProfile: ModelProfileId) => {
-    setModelProfile(nextProfile);
-    saveModelProfile(nextProfile);
-  };
-
-  const handleDeleteCase = useCallback((id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    setCases((prev) => {
-      const filtered = prev.filter((c) => c.id !== id);
-      if (filtered.length === 0) {
-        const fresh = createEmptyCase();
-        setActiveCaseId(fresh.id);
-        return [fresh];
-      }
-      if (activeCaseIdRef.current === id) {
-        setActiveCaseId(filtered[0].id);
-      }
-      return filtered;
-    });
-  }, []);
-
-  const handleRenameCase = useCallback((id: string, newTitle: string) => {
-    const trimmed = newTitle.trim();
-    if (!trimmed) return;
-    const ts = nowTimestamp();
-    setCases((prev) =>
-      prev.map((c) =>
-        c.id === id ? { ...c, title: trimmed, updatedAt: ts } : c
-      )
-    );
-  }, []);
-
-  const handleChangeCaseStatus = (status: CaseStatus) => {
-    if (!activeCase) return;
-    const ts = nowTimestamp();
-    setCases((prev) =>
-      prev.map((c) =>
-        c.id === activeCase.id ? { ...c, status, updatedAt: ts } : c
-      )
-    );
-  };
-
-  const handleToggleStep = useCallback((stepKey: string) => {
-    const targetId = activeCaseIdRef.current;
-    if (!targetId) return;
-    const ts = nowTimestamp();
-    setCases((prev) =>
-      prev.map((c) => {
-        if (c.id !== targetId) return c;
-        const nextSteps = { ...(c.completedSteps || {}) };
-        nextSteps[stepKey] = !nextSteps[stepKey];
-        return { ...c, completedSteps: nextSteps, updatedAt: ts };
-      })
-    );
-  }, []);
-
-  const handleToggleSafetyAck = useCallback((messageId: string) => {
-    const targetId = activeCaseIdRef.current;
-    if (!targetId) return;
-    const ts = nowTimestamp();
-    setCases((prev) =>
-      prev.map((c) => {
-        if (c.id !== targetId) return c;
-        const nextAck = { ...(c.acknowledgedSafety || {}) };
-        nextAck[messageId] = !nextAck[messageId];
-        return { ...c, acknowledgedSafety: nextAck, updatedAt: ts };
-      })
-    );
-  }, []);
+  const handleDeleteCase = useCallback(
+    (id: string, e: React.MouseEvent) => {
+      e.stopPropagation();
+      deleteCaseWithUndo(id);
+    },
+    [deleteCaseWithUndo]
+  );
 
   const handleQuickReply = useCallback((prefix: string) => {
     setInput(prefix);
@@ -422,349 +232,55 @@ export default function FixItWorkspace() {
     retryMessageRef.current(errorMessageId);
   }, []);
 
-  const processFiles = async (files: FileList | File[]) => {
-    const fileArray = Array.from(files);
-    if (fileArray.length === 0) return;
-
-    const remainingSlots = 6 - attachments.length;
-    if (remainingSlots <= 0) {
-      addToast("warning", "แนบได้สูงสุด 6 ไฟล์ต่อครั้งครับ");
-      return;
-    }
-
-    let runningSize = attachments.reduce((sum, a) => sum + a.size, 0);
-    const toRead = fileArray.slice(0, remainingSlots);
-    if (fileArray.length > remainingSlots) {
-      addToast(
-        "warning",
-        `แนบได้สูงสุด 6 ไฟล์ต่อครั้ง (เลือกเพิ่มได้อีก ${remainingSlots} ไฟล์)`
-      );
-    }
-
-    const newAttachments: FileAttachment[] = [];
-    let totalBytesSaved = 0;
-
-    for (const file of toRead) {
-      const kind = detectAttachmentKind(file);
-      if (!kind) {
-        addToast(
-          "error",
-          `ไม่รองรับไฟล์ "${file.name}" ครับ รองรับ: รูปภาพ, PDF, ไฟล์ข้อความ/Log (.txt, .csv, .json, .log), เสียง และวิดีโอ`
-        );
-        continue;
+  const handleRemoveAttachment = useCallback((idx: number) => {
+    const target = attachmentsRef.current[idx];
+    if (target) {
+      if (target.id) {
+        rawFileMapRef.current.delete(target.id);
       }
-
-      if (kind === "image") {
-        if (file.size > MAX_RAW_IMAGE_BYTES) {
-          addToast("warning", `รูปภาพ "${file.name}" มีขนาดเกิน 30 MB ครับ`);
-          continue;
-        }
-        try {
-          const compressed = await compressImageFile(file);
-          if (compressed.size > MAX_SINGLE_FILE_BYTES) {
-            addToast("warning", `ไฟล์ "${file.name}" มีขนาดเกิน 10 MB ครับ`);
-            continue;
-          }
-          if (runningSize + compressed.size > MAX_TOTAL_FILES_BYTES) {
-            addToast(
-              "warning",
-              "ขนาดไฟล์รวมทั้งหมดต่อครั้งไม่ควรเกิน 15 MB ครับ"
-            );
-            break;
-          }
-          runningSize += compressed.size;
-          if (compressed.wasCompressed) {
-            totalBytesSaved += Math.max(
-              0,
-              compressed.originalSize - compressed.size
-            );
-          }
-          newAttachments.push({
-            name:
-              file.name ||
-              `pasted-image-${attachments.length + newAttachments.length + 1}.png`,
-            mimeType: compressed.mimeType,
-            size: compressed.size,
-            dataUrl: compressed.dataUrl,
-            kind: "image",
-          });
-        } catch {
-          addToast("error", `ไม่สามารถอ่านรูปภาพ "${file.name}" ได้`);
-        }
-        continue;
-      }
-
-      if (file.size > MAX_SINGLE_FILE_BYTES) {
-        addToast("warning", `ไฟล์ "${file.name}" มีขนาดเกิน 10 MB ครับ`);
-        continue;
-      }
-      if (runningSize + file.size > MAX_TOTAL_FILES_BYTES) {
-        addToast("warning", "ขนาดไฟล์รวมทั้งหมดต่อครั้งไม่ควรเกิน 15 MB ครับ");
-        break;
-      }
-      runningSize += file.size;
-
-      try {
-        const dataUrl = await readFileAsDataUrl(file);
-        newAttachments.push({
-          name: file.name,
-          mimeType: file.type || "application/octet-stream",
-          size: file.size,
-          dataUrl,
-          kind,
-        });
-      } catch {
-        addToast("error", `ไม่สามารถอ่านไฟล์ "${file.name}" ได้`);
+      if (target.previewUrl && objectUrlsRef.current.has(target.previewUrl)) {
+        URL.revokeObjectURL(target.previewUrl);
+        objectUrlsRef.current.delete(target.previewUrl);
       }
     }
-
-    if (newAttachments.length > 0) {
-      setAttachments((prev) => [...prev, ...newAttachments].slice(0, 6));
-    }
-
-    if (totalBytesSaved >= 500 * 1024) {
-      addToast(
-        "info",
-        `บีบอัดรูปภาพอัตโนมัติ ช่วยประหยัดขนาดไฟล์ ${formatFileSize(
-          totalBytesSaved
-        )}`
-      );
-    }
-  };
-
-  const handleCancelRequest = useCallback(() => {
-    abortControllerRef.current?.abort();
+    setAttachments((prev) => prev.filter((_, i) => i !== idx));
   }, []);
 
-  const executeDiagnosis = async ({
-    targetCaseId,
-    userMsg,
-    priorMessages,
-    category,
-    assetContext,
-  }: {
-    targetCaseId: string;
-    userMsg: ChatMessage;
-    priorMessages: ChatMessage[];
-    category: RepairCategory;
-    assetContext?: string;
-  }) => {
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
+  const registerPreviewUrl = useCallback((file: File): string => {
+    const url = URL.createObjectURL(file);
+    objectUrlsRef.current.add(url);
+    return url;
+  }, []);
 
-    setIsLoading(true);
-    setLoadingProgress({
-      stage: "connecting",
-      message: "กำลังส่งข้อมูลให้ AI วิเคราะห์...",
-    });
-
-    try {
-      const res = await fetch("/api/diagnose", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-        body: JSON.stringify({
-          message: userMsg.text,
-          attachments: normalizeMessageAttachments(userMsg),
-          category,
-          mode: explanationMode,
-          modelProfile,
-          ...(assetContext ? { assetContext } : {}),
-          stream: true,
-          history: priorMessages.slice(-8).map((m) => ({
-            role: m.role,
-            text: m.text,
-            diagnostic: m.diagnostic,
-          })),
-        }),
+  const processFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const newAttachments = await processIncomingFiles({
+        files,
+        existingAttachments: attachmentsRef.current,
+        rawFileMap: rawFileMapRef.current,
+        registerPreviewUrl,
+        onToast: addToast,
       });
-
-      const contentType = res.headers.get("content-type") || "";
-      if (!res.ok) {
-        const rawErrText = await res.text().catch(() => "");
-        let parsedErrMessage = "";
-        if (rawErrText.trim()) {
-          try {
-            const errData = JSON.parse(rawErrText) as { error?: unknown };
-            if (typeof errData?.error === "string" && errData.error.trim()) {
-              parsedErrMessage = errData.error.trim();
-            }
-          } catch {
-            // non-JSON proxy/host error body (e.g. HTML or "An error occurred...")
-          }
-        }
-        if (parsedErrMessage) {
-          throw new Error(parsedErrMessage);
-        }
-        if (res.status === 504 || res.status === 524) {
-          throw new Error(
-            "เซิร์ฟเวอร์ใช้เวลานานเกินกำหนด (Timeout) กรุณากด 'ลองวิเคราะห์ใหม่' ครับ"
-          );
-        }
-        if (res.status === 413) {
-          throw new Error(
-            "ขนาดข้อมูลหรือไฟล์แนบใหญ่เกินกำหนด กรุณาลดขนาดหรือจำนวนไฟล์แล้วลองใหม่ครับ"
-          );
-        }
-        if (res.status === 502 || res.status === 503) {
-          throw new Error(
-            "เซิร์ฟเวอร์ไม่ว่างชั่วคราว กรุณารอสักครู่แล้วกด 'ลองวิเคราะห์ใหม่' ครับ"
-          );
-        }
-        throw new Error("ไม่สามารถเชื่อมต่อ AI ได้ในขณะนี้ กรุณาลองใหม่อีกครั้งครับ");
+      if (newAttachments.length > 0) {
+        setAttachments((prev) => [...prev, ...newAttachments].slice(0, 6));
       }
-
-      if (contentType.includes("application/x-ndjson") && res.body) {
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        let receivedResult = false;
-
-        const handleEvent = (event: DiagnoseStreamEvent) => {
-          if (event.type === "status") {
-            setLoadingProgress((prev) => ({
-              ...prev,
-              stage: event.stage,
-              message: event.message,
-              model: event.model ?? prev?.model,
-            }));
-          } else if (event.type === "preview") {
-            setLoadingProgress((prev) => ({
-              stage: prev?.stage || "analyzing",
-              message: prev?.message || "กำลังวิเคราะห์อาการ...",
-              model: prev?.model,
-              previewHeadline: event.headline ?? prev?.previewHeadline,
-              previewRiskLevel: event.riskLevel ?? prev?.previewRiskLevel,
-            }));
-          } else if (event.type === "result") {
-            receivedResult = true;
-            const assistantMsg = createAssistantMessage(
-              event.diagnostic,
-              Boolean(event.isDemo),
-              typeof event.modelUsed === "string" ? event.modelUsed : undefined
-            );
-            setCases((prev) =>
-              prev.map((c) =>
-                c.id === targetCaseId
-                  ? {
-                      ...c,
-                      messages: [...c.messages, assistantMsg],
-                      updatedAt: assistantMsg.timestamp,
-                    }
-                  : c
-              )
-            );
-          } else if (event.type === "error") {
-            throw new Error(event.error || "เกิดข้อผิดพลาดในการวิเคราะห์อาการ");
-          }
-        };
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-
-          const lines = buffer.split("\n");
-          buffer = lines.pop() ?? "";
-
-          for (const line of lines) {
-            const event = parseDiagnoseStreamLine(line);
-            if (event) {
-              handleEvent(event);
-            }
-          }
-        }
-
-        const trailingEvent = parseDiagnoseStreamLine(buffer);
-        if (trailingEvent) {
-          handleEvent(trailingEvent);
-        }
-
-        if (!receivedResult && !controller.signal.aborted) {
-          throw new Error(
-            "ไม่ได้รับผลลัพธ์การวิเคราะห์จากเซิร์ฟเวอร์ (อาจหมดเวลาเชื่อมต่อ) กรุณากด 'ลองวิเคราะห์ใหม่' ครับ"
-          );
-        }
-      } else {
-        const rawBodyText = await res.text();
-        let data: {
-          diagnostic?: Parameters<typeof createAssistantMessage>[0];
-          isDemo?: unknown;
-          modelUsed?: unknown;
-        };
-        try {
-          data = JSON.parse(rawBodyText) as typeof data;
-        } catch {
-          throw new Error(
-            "การเชื่อมต่อกับเซิร์ฟเวอร์ขัดข้องหรือหมดเวลาระหว่างวิเคราะห์ กรุณากด 'ลองวิเคราะห์ใหม่' ครับ"
-          );
-        }
-        if (!data || !data.diagnostic) {
-          throw new Error(
-            "การเชื่อมต่อกับเซิร์ฟเวอร์ขัดข้องหรือหมดเวลาระหว่างวิเคราะห์ กรุณากด 'ลองวิเคราะห์ใหม่' ครับ"
-          );
-        }
-        const assistantMsg = createAssistantMessage(
-          data.diagnostic,
-          Boolean(data.isDemo),
-          typeof data.modelUsed === "string" ? data.modelUsed : undefined
-        );
-        setCases((prev) =>
-          prev.map((c) =>
-            c.id === targetCaseId
-              ? {
-                  ...c,
-                  messages: [...c.messages, assistantMsg],
-                  updatedAt: assistantMsg.timestamp,
-                }
-              : c
-          )
-        );
-      }
-    } catch (err) {
-      const isAborted =
-        (err instanceof DOMException && err.name === "AbortError") ||
-        controller.signal.aborted;
-
-      if (isAborted) {
-        const cancelMsg = createErrorMessage(
-          "ยกเลิกการวิเคราะห์แล้ว — คุณสามารถกดลองวิเคราะห์ใหม่ได้ทุกเมื่อ"
-        );
-        setCases((prev) =>
-          prev.map((c) =>
-            c.id === targetCaseId
-              ? { ...c, messages: [...c.messages, cancelMsg] }
-              : c
-          )
-        );
-        addToast("info", "ยกเลิกการวิเคราะห์แล้ว");
-        return;
-      }
-
-      const errorMsg = createErrorMessage(
-        err instanceof Error
-          ? `เกิดข้อผิดพลาด: ${err.message}`
-          : "เกิดข้อผิดพลาดที่ไม่ทราบสาเหตุ"
-      );
-      setCases((prev) =>
-        prev.map((c) =>
-          c.id === targetCaseId
-            ? { ...c, messages: [...c.messages, errorMsg] }
-            : c
-        )
-      );
-    } finally {
-      abortControllerRef.current = null;
-      setIsLoading(false);
-      setLoadingProgress(null);
-    }
-  };
+    },
+    [addToast, registerPreviewUrl]
+  );
 
   const sendMessage = async (
     overrideText?: string,
     overrideCategory?: RepairCategory
   ) => {
     if (isLoading) return;
+    if (!isOnline) {
+      addToast(
+        "warning",
+        "ขณะนี้กำลังออฟไลน์ — ยังเปิดอ่านประวัติเคสเก่าได้ แต่ต้องต่อเน็ตเพื่อวิเคราะห์อาการใหม่ครับ"
+      );
+      return;
+    }
+
     const textToSend = (overrideText ?? input).trim();
     if (!textToSend && attachments.length === 0) return;
 
@@ -783,7 +299,7 @@ export default function FixItWorkspace() {
     if (!overrideText) setInput("");
     setAttachments([]);
     setWizardDismissedForMsgId(null);
-    setMobilePane("guide");
+    setWizardSheetOpen(false);
 
     const updatedTitle =
       targetCase.messages.length === 0
@@ -912,7 +428,7 @@ export default function FixItWorkspace() {
     dragCounterRef.current = 0;
     setIsDraggingFiles(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      processFiles(e.dataTransfer.files);
+      void processFiles(e.dataTransfer.files);
     }
   };
 
@@ -931,17 +447,17 @@ export default function FixItWorkspace() {
     if (lastAssistantMsgIdRef.current) {
       setWizardDismissedForMsgId(lastAssistantMsgIdRef.current);
     }
-    setMobilePane("guide");
+    setWizardSheetOpen(false);
   }, []);
 
   const stableOnWizardSubmit = useCallback((formatted: string) => {
-    setMobilePane("guide");
+    setWizardSheetOpen(false);
     sendMessageRef.current(formatted);
   }, []);
 
   const handleFocusWizard = useCallback(() => {
     setWizardDismissedForMsgId(null);
-    setMobilePane("wizard");
+    setWizardSheetOpen(true);
     setWizardHighlighted(true);
     if (wizardHighlightTimerRef.current) {
       clearTimeout(wizardHighlightTimerRef.current);
@@ -954,6 +470,45 @@ export default function FixItWorkspace() {
       wizardAsideRef.current?.focus({ preventScroll: true });
     });
   }, []);
+
+  const handleOpenFieldMode = useCallback(
+    (
+      data: DiagnosticResponse,
+      messageId?: string,
+      initialStepIndex: number = 0
+    ) => {
+      setFieldModeState({ data, messageId, initialStepIndex });
+    },
+    []
+  );
+
+  const handleMobileNavTab = (tab: MobileNavTab) => {
+    if (tab === "diagnose") {
+      setSidebarOpen(false);
+      setShowGarageModal(false);
+      setShowMobileSettings(false);
+    } else if (tab === "cases") {
+      setShowGarageModal(false);
+      setShowMobileSettings(false);
+      setSidebarOpen(true);
+    } else if (tab === "garage") {
+      setSidebarOpen(false);
+      setShowMobileSettings(false);
+      setShowGarageModal(true);
+    } else if (tab === "settings") {
+      setSidebarOpen(false);
+      setShowGarageModal(false);
+      setShowMobileSettings(true);
+    }
+  };
+
+  const activeMobileTab: MobileNavTab = sidebarOpen
+    ? "cases"
+    : showGarageModal
+    ? "garage"
+    : showMobileSettings
+    ? "settings"
+    : "diagnose";
 
   const availableWizardQuestions =
     lastAssistantMsg &&
@@ -969,7 +524,6 @@ export default function FixItWorkspace() {
     ? []
     : availableWizardQuestions;
   const hasActiveWizard = activeWizardQuestions.length > 0;
-  const effectiveMobilePane = hasActiveWizard ? mobilePane : "guide";
 
   const hasAnyDiagnostic = Boolean(
     activeCase?.messages.some((m) => m.role === "assistant" && m.diagnostic)
@@ -980,8 +534,10 @@ export default function FixItWorkspace() {
   return (
     <>
       <div
-        className={`flex h-dvh overflow-hidden bg-slate-50 ${
-          showRepairSheet || showGarageModal ? "print:hidden" : ""
+        className={`flex h-dvh overflow-hidden bg-slate-50 dark:bg-slate-950 ${
+          showRepairSheet || showGarageModal || fieldModeState
+            ? "print:hidden"
+            : ""
         }`}
       >
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
@@ -991,12 +547,14 @@ export default function FixItWorkspace() {
           activeCaseId={activeCase?.id || ""}
           assetCount={assets.length}
           isOpen={sidebarOpen}
+          isDark={isDark}
+          onToggleTheme={toggleDarkLight}
           onClose={handleCloseSidebar}
           onNewCase={handleNewCase}
           onOpenGarage={handleOpenGarage}
           onSelectCase={handleSelectCase}
           onDeleteCase={handleDeleteCase}
-          onRenameCase={handleRenameCase}
+          onRenameCase={renameCase}
         />
 
         <div
@@ -1007,28 +565,29 @@ export default function FixItWorkspace() {
           onDrop={handleDrop}
         >
           {isDraggingFiles && (
-            <div className="absolute inset-0 z-30 bg-orange-50/90 backdrop-blur-xs border-2 border-dashed border-orange-500 m-3 rounded-2xl flex flex-col items-center justify-center gap-2 pointer-events-none">
-              <UploadCloud className="w-10 h-10 text-orange-600" />
-              <p className="text-sm font-bold text-orange-900">
+            <div className="absolute inset-0 z-30 bg-orange-50/90 dark:bg-orange-950/90 backdrop-blur-xs border-2 border-dashed border-orange-500 m-3 rounded-2xl flex flex-col items-center justify-center gap-2 pointer-events-none">
+              <UploadCloud className="w-10 h-10 text-orange-600 dark:text-orange-400" />
+              <p className="text-sm font-bold text-orange-900 dark:text-orange-100">
                 วางรูปภาพหรือไฟล์แนบที่นี่
               </p>
-              <p className="text-xs text-orange-700">
-                รองรับรูปภาพ, PDF, Log, เสียง และวิดีโอ (สูงสุด 6 ไฟล์)
+              <p className="text-xs text-orange-700 dark:text-orange-300">
+                รองรับรูปภาพ, วิดีโอ (สูงสุด 50 MB), เสียง (สูงสุด 20 MB), PDF
+                และไฟล์ Log (สูงสุด 6 ไฟล์)
               </p>
             </div>
           )}
 
-          <header className="h-12 md:h-14 bg-white border-b border-slate-200 px-3 md:px-4 flex items-center justify-between gap-2 shrink-0">
+          <header className="h-12 md:h-14 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 md:px-4 flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2 min-w-0 flex-1">
               <button
                 type="button"
                 onClick={() => setSidebarOpen(true)}
-                className="p-1.5 -ml-1 rounded-lg text-slate-600 hover:bg-slate-100 lg:hidden shrink-0"
+                className="min-w-[40px] min-h-[40px] -ml-1 flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 lg:hidden shrink-0"
                 aria-label="เปิดแถบเมนูเคสซ่อม"
               >
                 <Menu className="w-5 h-5" />
               </button>
-              <span className="font-bold text-sm sm:text-base text-slate-900 truncate min-w-0 flex-1 md:flex-none md:max-w-[200px] lg:max-w-xs">
+              <span className="font-bold text-sm sm:text-base text-slate-900 dark:text-white truncate min-w-0 flex-1 md:flex-none md:max-w-[220px] lg:max-w-xs">
                 {activeCase?.title || "Fix it AI"}
               </span>
 
@@ -1037,9 +596,9 @@ export default function FixItWorkspace() {
                   aria-label="สถานะเคสซ่อม"
                   value={currentStatus}
                   onChange={(e) =>
-                    handleChangeCaseStatus(e.target.value as CaseStatus)
+                    changeCaseStatus(e.target.value as CaseStatus)
                   }
-                  className={`hidden md:block rounded-full border px-2.5 py-0.5 text-[11px] font-semibold focus:outline-none focus:ring-2 focus:ring-orange-400 cursor-pointer shrink-0 ${statusMeta.badgeClass}`}
+                  className={`hidden md:block rounded-full border px-2.5 py-1 text-[11px] font-semibold focus:outline-none focus:ring-2 focus:ring-orange-400 cursor-pointer shrink-0 ${statusMeta.badgeClass}`}
                 >
                   <option value="diagnosing">กำลังตรวจเช็ก</option>
                   <option value="waiting_parts">รออะไหล่</option>
@@ -1050,13 +609,13 @@ export default function FixItWorkspace() {
 
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               <select
-                aria-label="เลือกรุ่นโมเดล Gemini"
+                aria-label="เลือกรุ่นโมเดล AI"
                 value={modelProfile}
                 onChange={(e) =>
-                  handleChangeModelProfile(e.target.value as ModelProfileId)
+                  changeModelProfile(e.target.value as ModelProfileId)
                 }
-                title="เลือกรุ่นโมเดล AI (ค่าเริ่มต้นใช้ Gemini 4)"
-                className="hidden md:block rounded-lg border border-slate-200 bg-slate-100 px-2 py-1 text-[11px] font-semibold text-slate-700 hover:border-orange-300 focus:outline-none focus:ring-2 focus:ring-orange-400 cursor-pointer"
+                title="เลือกระดับความเร็วและความละเอียดของ AI"
+                className="hidden md:block rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-orange-300 focus:outline-none focus:ring-2 focus:ring-orange-400 cursor-pointer"
               >
                 {GEMINI_MODEL_OPTIONS.map((opt) => (
                   <option key={opt.id} value={opt.id}>
@@ -1066,48 +625,45 @@ export default function FixItWorkspace() {
               </select>
 
               <div
-                className="hidden md:inline-flex items-center rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-semibold"
+                className="hidden md:inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 p-0.5 text-[11px] font-semibold"
                 role="group"
                 aria-label="ระดับคำอธิบายของ AI"
               >
                 <button
                   type="button"
-                  onClick={() => handleChangeExplanationMode("beginner")}
+                  onClick={() => changeExplanationMode("beginner")}
                   title="โหมดมือใหม่: อธิบายเข้าใจง่าย ไม่เน้นศัพท์เทคนิค"
-                  className={`px-2 py-1 rounded-md transition-colors ${
+                  className={`px-2.5 py-1 rounded-lg transition-colors ${
                     explanationMode === "beginner"
-                      ? "bg-white text-slate-900 shadow-2xs"
-                      : "text-slate-500 hover:text-slate-800"
+                      ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs"
+                      : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white"
                   }`}
                 >
                   มือใหม่
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleChangeExplanationMode("technician")}
+                  onClick={() => changeExplanationMode("technician")}
                   title="โหมดช่าง: เจาะลึกจุดวัดไฟ ค่าความต้านทาน โค้ด OBD และลำดับวงจร"
-                  className={`px-2 py-1 rounded-md transition-colors ${
+                  className={`px-2.5 py-1 rounded-lg transition-colors ${
                     explanationMode === "technician"
                       ? "bg-orange-600 text-white shadow-2xs"
-                      : "text-slate-500 hover:text-slate-800"
+                      : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white"
                   }`}
                 >
                   โหมดช่าง
                 </button>
               </div>
 
-              {availableWizardQuestions.length > 0 && isWizardDismissed && (
+              {canInstall && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setWizardDismissedForMsgId(null);
-                    setMobilePane("wizard");
-                  }}
-                  className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-orange-50 text-orange-700 border border-orange-200 hover:bg-orange-100 transition-colors"
-                  title="เปิดช่องตอบคำถามช่วยวิเคราะห์"
+                  onClick={() => void triggerInstall()}
+                  className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-orange-50 dark:bg-orange-950/60 text-orange-700 dark:text-orange-300 border border-orange-200 dark:border-orange-800 hover:bg-orange-100 transition-colors"
+                  title="ติดตั้ง Fix it AI เป็นแอป"
                 >
-                  <HelpCircle className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">คำถามช่วยวิเคราะห์</span>
+                  <Download className="w-3.5 h-3.5" />
+                  <span>ติดตั้งแอป</span>
                 </button>
               )}
 
@@ -1115,7 +671,7 @@ export default function FixItWorkspace() {
                 <button
                   type="button"
                   onClick={() => setShowRepairSheet(true)}
-                  className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800 transition-colors"
+                  className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-900 dark:bg-slate-800 text-white hover:bg-slate-800 dark:hover:bg-slate-700 border border-transparent dark:border-slate-700 transition-colors"
                 >
                   <ClipboardCheck className="w-3.5 h-3.5 text-orange-400" />
                   <span className="hidden sm:inline">ใบสรุปส่งช่าง</span>
@@ -1125,98 +681,32 @@ export default function FixItWorkspace() {
 
               <button
                 type="button"
-                onClick={() => setShowMobileSettings((v) => !v)}
-                aria-label="ตั้งค่าโหมดและโมเดล"
-                aria-expanded={showMobileSettings}
-                title="ตั้งค่าสถานะ โมเดล และโหมดคำอธิบาย"
-                className={`relative md:hidden p-1.5 rounded-lg border transition-colors ${
-                  showMobileSettings
-                    ? "bg-orange-50 text-orange-700 border-orange-300"
-                    : "bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200"
-                }`}
+                onClick={toggleDarkLight}
+                className="hidden md:flex items-center justify-center w-9 h-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:border-orange-300 transition-colors"
+                title={isDark ? "สลับเป็นโหมดสว่าง" : "สลับเป็นโหมดมืด (โรงรถ)"}
+                aria-label="สลับโหมดสว่าง/มืด"
               >
-                <SlidersHorizontal className="w-4 h-4" />
-                {(explanationMode === "technician" || modelProfile !== "auto") &&
-                  !showMobileSettings && (
-                    <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-orange-600" />
-                  )}
+                {isDark ? (
+                  <Sun className="w-4 h-4 text-amber-400" />
+                ) : (
+                  <Moon className="w-4 h-4" />
+                )}
               </button>
-
-              <span className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-orange-50 text-orange-800 border border-orange-200">
-                <Sparkles className="w-3.5 h-3.5 text-orange-600" />
-                <span>Dev. By Kru.Gorthailand</span>
-              </span>
             </div>
           </header>
 
-          {showMobileSettings && (
-            <div className="md:hidden border-b border-slate-200 bg-slate-50/95 px-3 py-2 shrink-0">
-              <div className="flex flex-wrap items-center gap-2">
-                {activeCase && (
-                  <select
-                    aria-label="สถานะเคสซ่อม"
-                    value={currentStatus}
-                    onChange={(e) =>
-                      handleChangeCaseStatus(e.target.value as CaseStatus)
-                    }
-                    className={`rounded-lg border px-2 py-1 text-[11px] font-semibold focus:outline-none focus:ring-2 focus:ring-orange-400 cursor-pointer ${statusMeta.badgeClass}`}
-                  >
-                    <option value="diagnosing">กำลังตรวจเช็ก</option>
-                    <option value="waiting_parts">รออะไหล่</option>
-                    <option value="resolved">ซ่อมเสร็จแล้ว</option>
-                  </select>
-                )}
-
-                <select
-                  aria-label="เลือกรุ่นโมเดล Gemini"
-                  value={modelProfile}
-                  onChange={(e) =>
-                    handleChangeModelProfile(e.target.value as ModelProfileId)
-                  }
-                  className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-orange-400 cursor-pointer"
-                >
-                  {GEMINI_MODEL_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.shortLabel}
-                    </option>
-                  ))}
-                </select>
-
-                <div
-                  className="inline-flex items-center rounded-lg border border-slate-200 bg-white p-0.5 text-[11px] font-semibold ml-auto"
-                  role="group"
-                  aria-label="ระดับคำอธิบายของ AI"
-                >
-                  <button
-                    type="button"
-                    onClick={() => handleChangeExplanationMode("beginner")}
-                    className={`px-2 py-1 rounded-md transition-colors ${
-                      explanationMode === "beginner"
-                        ? "bg-slate-900 text-white"
-                        : "text-slate-600"
-                    }`}
-                  >
-                    มือใหม่
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleChangeExplanationMode("technician")}
-                    className={`px-2 py-1 rounded-md transition-colors ${
-                      explanationMode === "technician"
-                        ? "bg-orange-600 text-white"
-                        : "text-slate-600"
-                    }`}
-                  >
-                    โหมดช่าง
-                  </button>
-                </div>
-              </div>
+          {!isOnline && (
+            <div className="bg-amber-50 dark:bg-amber-950/70 border-b border-amber-200 dark:border-amber-800 px-3 sm:px-4 py-1.5 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2 shrink-0">
+              <WifiOff className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span className="truncate">
+                โหมดออฟไลน์ — ยังเปิดดูประวัติเคสและ My Garage ได้ตามปกติ (ต่อเน็ตเพื่อวิเคราะห์อาการใหม่)
+              </span>
             </div>
           )}
 
           {activeCase?.assetSummary && (
-            <div className="bg-orange-50/70 border-b border-orange-100 px-3 sm:px-4 py-1.5 text-xs text-orange-900 flex items-center gap-2 shrink-0">
-              <Warehouse className="w-3.5 h-3.5 text-orange-600 shrink-0" />
+            <div className="bg-orange-50/70 dark:bg-orange-950/30 border-b border-orange-100 dark:border-slate-800 px-3 sm:px-4 py-1.5 text-xs text-orange-900 dark:text-orange-200 flex items-center gap-2 shrink-0">
+              <Warehouse className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400 shrink-0" />
               <span className="truncate">
                 <span className="font-semibold">อุปกรณ์ที่ผูกกับเคสนี้: </span>
                 {activeCase.assetSummary}
@@ -1224,55 +714,35 @@ export default function FixItWorkspace() {
             </div>
           )}
 
-          {hasActiveWizard && (
-            <div className="md:hidden border-b border-slate-200 bg-white px-2.5 py-1.5 shrink-0">
-              <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1">
-                <button
-                  type="button"
-                  onClick={() => setMobilePane("guide")}
-                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap truncate transition-colors ${
-                    effectiveMobilePane === "guide"
-                      ? "bg-white text-slate-900 shadow-2xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
-                >
-                  แนวทางตรวจเช็ก
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMobilePane("wizard")}
-                  className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap truncate transition-colors ${
-                    effectiveMobilePane === "wizard"
-                      ? "bg-orange-600 text-white shadow-2xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
-                >
-                  {effectiveMobilePane !== "wizard" && (
-                    <span className="w-2 h-2 rounded-full bg-orange-600 animate-pulse shrink-0" />
-                  )}
-                  <span>ตอบคำถาม ({activeWizardQuestions.length})</span>
-                </button>
-              </div>
-            </div>
-          )}
-
           <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
-            <main
-              className={`flex-1 min-w-0 min-h-0 overflow-y-auto px-2.5 sm:px-5 py-3 sm:py-5 ${
-                hasActiveWizard && effectiveMobilePane === "wizard"
-                  ? "hidden md:block"
-                  : "block"
-              }`}
-            >
+            <main className="flex-1 min-w-0 min-h-0 overflow-y-auto px-2.5 sm:px-5 py-3 sm:py-5">
               <div className="max-w-3xl mx-auto space-y-4 sm:space-y-6">
                 {(!activeCase || activeCase.messages.length === 0) && (
                   <WelcomeScreen
                     assets={assets}
-                    onSelectStarter={(prompt, category) =>
-                      sendMessage(prompt, category)
+                    activeCategory={activeCase?.category ?? "automotive"}
+                    explanationMode={explanationMode}
+                    onChangeExplanationMode={changeExplanationMode}
+                    onSelectCategory={(cat) => {
+                      changeActiveCaseCategory(cat);
+                      requestAnimationFrame(() => {
+                        textareaRef.current?.focus();
+                      });
+                    }}
+                    onTryExample={(prompt, category) =>
+                      void sendMessage(prompt, category)
                     }
                     onSelectAsset={handleStartCaseWithAsset}
                     onOpenGarage={() => setShowGarageModal(true)}
+                    onQuickCapture={(captureMode) => {
+                      if (captureMode === "photo") {
+                        composerRef.current?.triggerPhoto();
+                      } else if (captureMode === "video") {
+                        composerRef.current?.triggerVideo();
+                      } else {
+                        composerRef.current?.triggerAudioRecord();
+                      }
+                    }}
                   />
                 )}
 
@@ -1284,10 +754,10 @@ export default function FixItWorkspace() {
                     loadingProgress={loadingProgress}
                     completedSteps={activeCase.completedSteps}
                     acknowledgedSafety={activeCase.acknowledgedSafety}
-                    onCancelLoading={handleCancelRequest}
+                    onCancelLoading={cancelRequest}
                     onRetryMessage={stableOnRetryMessage}
-                    onToggleStep={handleToggleStep}
-                    onToggleSafetyAck={handleToggleSafetyAck}
+                    onToggleStep={toggleStep}
+                    onToggleSafetyAck={toggleSafetyAck}
                     onQuickReply={handleQuickReply}
                     onQuickSend={stableOnQuickSend}
                     onPreviewImage={setLightboxImage}
@@ -1298,21 +768,19 @@ export default function FixItWorkspace() {
                     }
                     activeWizardCount={availableWizardQuestions.length}
                     onFocusWizard={handleFocusWizard}
+                    onOpenFieldMode={handleOpenFieldMode}
                   />
                 )}
               </div>
             </main>
 
+            {/* Desktop Wizard Aside */}
             {hasActiveWizard && (
               <aside
                 ref={wizardAsideRef}
                 tabIndex={-1}
                 aria-label="ตอบคำถามช่วยวิเคราะห์"
-                className={`flex-1 min-h-0 md:flex-none md:w-[300px] lg:w-[350px] xl:w-[390px] shrink-0 md:border-l-2 md:border-orange-200/80 md:shadow-[-6px_0_20px_-12px_rgba(234,88,12,0.22)] bg-white outline-none ${
-                  effectiveMobilePane === "wizard"
-                    ? "flex flex-col"
-                    : "hidden md:flex md:flex-col"
-                }`}
+                className="hidden md:flex md:flex-col md:w-[300px] lg:w-[350px] xl:w-[390px] shrink-0 md:border-l-2 md:border-orange-200/80 dark:md:border-slate-800 md:shadow-[-6px_0_20px_-12px_rgba(234,88,12,0.22)] bg-white dark:bg-slate-900 outline-none"
               >
                 <WizardPanel
                   key={lastAssistantMsg?.id}
@@ -1326,28 +794,79 @@ export default function FixItWorkspace() {
             )}
           </div>
 
+          {/* Mobile Thumb-Zone Wizard Bar & Bottom Sheet */}
+          {hasActiveWizard && (
+            <WizardBottomSheet
+              questions={activeWizardQuestions}
+              isOpen={wizardSheetOpen}
+              isLoading={isLoading}
+              isHighlighted={wizardHighlighted}
+              onOpen={() => setWizardSheetOpen(true)}
+              onClose={() => setWizardSheetOpen(false)}
+              onDismiss={handleDismissWizard}
+              onSubmit={stableOnWizardSubmit}
+            />
+          )}
+
           <ChatComposer
-            className={
-              hasActiveWizard && effectiveMobilePane === "wizard"
-                ? "hidden md:block"
-                : undefined
-            }
             input={input}
             onInputChange={setInput}
             textareaRef={textareaRef}
+            composerRef={composerRef}
             attachments={attachments}
             onFilesSelected={processFiles}
-            onRemoveAttachment={(idx) =>
-              setAttachments((prev) => prev.filter((_, i) => i !== idx))
-            }
+            onRemoveAttachment={handleRemoveAttachment}
             onPreviewImage={setLightboxImage}
             onVoiceError={(msg) => addToast("warning", msg)}
-            onSend={(override) => sendMessage(override)}
+            onSend={(override) => void sendMessage(override)}
             isLoading={isLoading}
             hasMessages={Boolean(activeCase && activeCase.messages.length > 0)}
+            activeCategory={activeCase?.category}
+          />
+
+          <MobileBottomNav
+            activeTab={activeMobileTab}
+            caseCount={cases.length}
+            assetCount={assets.length}
+            hasCustomSettings={
+              explanationMode === "technician" ||
+              modelProfile !== "auto" ||
+              themePreference !== "system"
+            }
+            onSelectTab={handleMobileNavTab}
           />
         </div>
       </div>
+
+      <MobileSettingsSheet
+        isOpen={showMobileSettings}
+        activeCase={activeCase}
+        explanationMode={explanationMode}
+        modelProfile={modelProfile}
+        themePreference={themePreference}
+        canInstallPwa={canInstall}
+        onClose={() => setShowMobileSettings(false)}
+        onChangeCaseStatus={changeCaseStatus}
+        onUpdateCaseResolution={updateCaseResolution}
+        onChangeExplanationMode={changeExplanationMode}
+        onChangeModelProfile={changeModelProfile}
+        onChangeTheme={setThemePreference}
+        onInstallPwa={() => void triggerInstall()}
+      />
+
+      {fieldModeState && (
+        <FieldModeModal
+          data={fieldModeState.data}
+          messageId={fieldModeState.messageId}
+          initialStepIndex={fieldModeState.initialStepIndex}
+          completedSteps={activeCase?.completedSteps}
+          onToggleStep={toggleStep}
+          onQuickSend={stableOnQuickSend}
+          onQuickReply={handleQuickReply}
+          onTriggerCamera={() => composerRef.current?.triggerPhoto()}
+          onClose={() => setFieldModeState(null)}
+        />
+      )}
 
       <ImageLightbox
         image={lightboxImage}
@@ -1359,16 +878,19 @@ export default function FixItWorkspace() {
           repairCase={activeCase}
           onClose={() => setShowRepairSheet(false)}
           onCopySuccess={(msg) => addToast("success", msg)}
+          onUpdateCaseResolution={updateCaseResolution}
         />
       )}
 
       {showGarageModal && (
         <GarageModal
           assets={assets}
+          cases={cases}
           onClose={() => setShowGarageModal(false)}
-          onSaveAsset={handleSaveAsset}
-          onDeleteAsset={handleDeleteAsset}
+          onSaveAsset={saveAsset}
+          onDeleteAsset={deleteAsset}
           onStartCaseWithAsset={handleStartCaseWithAsset}
+          onSelectCase={handleSelectCase}
         />
       )}
     </>
